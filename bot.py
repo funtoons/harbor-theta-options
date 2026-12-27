@@ -40,6 +40,7 @@ DERIBIT_PLANS = [
     ("BTC-USD", "BTC_USDC", "2027-01-01", "0.25", 4.5, 6.5, 5.5, 7.5),
     ("BTC-USD", "BTC_USDC", "2027-01-08", "0.25", 8.5, 10.5, 7.5, 9.5),
     ("ETH-USD", "ETH_USDC", "2027-01-08", "5", 6.5, 9.5, 8.5, 11.5),
+    ("ETH-USD", "ETH_USDC", "2027-01-01", "1", 5.0, 7.0, 5.5, 12.0),
 ]
 # (ticker, expiry, short-put % below spot, width in dollars)
 US_PLANS = [
@@ -142,6 +143,14 @@ class Bot:
         }
         status, resp = http_json(f"{API}/v1/orders", self.key, "POST", body)
         order = resp.get("order", resp)
+        # Fills are asynchronous: an accepted market order fills about a
+        # second later, so poll it to a terminal state before deciding.
+        deadline = time.time() + 90
+        while order.get("status") in ("accepted", "partially_filled") \
+                and order.get("id") and time.time() < deadline:
+            time.sleep(2)
+            _, polled = http_json(f"{API}/v1/orders/{order['id']}", self.key)
+            order = polled.get("order", polled)
         rec = {"n": n, "symbol": symbol, "side": side, "qty": str(qty),
                "http": status, "status": order.get("status"),
                "filled_qty": order.get("filled_qty"),
@@ -213,7 +222,7 @@ class Bot:
     def open_deribit_condor(self, plan, book):
         underlying, base, expiry, qty, sp, wp, sc, wc = plan
         name = f"{base}-{expiry}"
-        if name in self.state["spreads"]:
+        if self.state["spreads"].get(name, {}).get("status") in ("open", "closed"):
             return
         listed = {i["symbol"] for i in self.instruments(underlying)
                   if i["expiration"] == expiry and i["tradable"]}
@@ -238,11 +247,20 @@ class Bot:
         log(f"{name}: spot {spot:.0f} put {legs['wing_put'][0]}..{legs['short_put'][0]} "
             f"credit~{put_credit:.1f} call {legs['short_call'][0]}..{legs['wing_call'][0]} "
             f"credit~{call_credit:.1f} qty {qty}")
-        # Wings first: the book is never naked, even between legs.
+        # Wings first: the book is never naked, even between legs. On a
+        # restart, legs already held at full size are not bought again.
+        held = self.positions()
         opened = {}
         for label, side in [("wing_put", "buy"), ("wing_call", "buy"),
                             ("short_put", "sell"), ("short_call", "sell")]:
-            rec = self.order(legs[label][0], side, qty)
+            symbol = legs[label][0]
+            pos_qty = float(held.get(symbol, {}).get("qty", 0))
+            if (side == "buy" and pos_qty >= float(qty)) or \
+                    (side == "sell" and pos_qty <= -float(qty)):
+                log(f"{name}: {label} {symbol} already held {pos_qty}; skip")
+                opened[label] = {"symbol": symbol, "status": "filled"}
+                continue
+            rec = self.order(symbol, side, qty)
             opened[label] = rec
             if rec["status"] not in ("filled", "partially_filled"):
                 log(f"{name}: {label} not filled ({rec['status']}); halting tranche")
@@ -275,7 +293,7 @@ class Bot:
     def open_us_spread(self, plan):
         ticker, expiry, pct, width = plan
         name = f"{ticker}-{expiry}-putspread"
-        if name in self.state["spreads"]:
+        if self.state["spreads"].get(name, {}).get("status") in ("open", "closed"):
             return
         spot = self.us_spot(ticker)
         short_strike = round(spot * (1 - pct / 100))
@@ -288,7 +306,11 @@ class Bot:
             log(f"{name}: strikes {wing_strike}/{short_strike} not listed; skip")
             return
         log(f"{name}: spot {spot:.2f} sell {short} buy {wing}")
-        rec_wing = self.order(wing, "buy", "1")
+        held = self.positions()
+        if float(held.get(wing, {}).get("qty", 0)) >= 1:
+            rec_wing = {"status": "filled", "avg_fill_price": held[wing]["avg_cost"]}
+        else:
+            rec_wing = self.order(wing, "buy", "1")
         if rec_wing["status"] not in ("filled", "partially_filled"):
             log(f"{name}: wing not filled; halting")
             self.state["spreads"][name] = {"status": "partial"}

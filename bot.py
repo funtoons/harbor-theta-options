@@ -23,10 +23,9 @@ restart never double-opens a tranche.
 
 import json
 import os
+import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -58,26 +57,30 @@ def log(msg):
 
 
 def http_json(url, key=None, method="GET", body=None, timeout=30):
-    data = json.dumps(body).encode() if body is not None else None
-    headers = {"User-Agent": "harbor-theta-options/1.0", "Accept": "application/json"}
+    """JSON over curl: urllib truncates predicted.gg's chunked responses."""
+    cmd = ["curl", "-sS", "--max-time", str(timeout), "-X", method,
+           "-H", "User-Agent: harbor-theta-options/1.0",
+           "-H", "Accept: application/json", "-w", "\n%{http_code}"]
     if key:
-        headers["Authorization"] = f"Bearer {key}"
-    if data:
-        headers["Content-Type"] = "application/json"
+        cmd += ["-H", f"Authorization: Bearer {key}"]
+    if body is not None:
+        cmd += ["-H", "Content-Type: application/json", "-d", json.dumps(body)]
+    cmd.append(url)
     last = None
     for attempt in range(3):
         try:
-            req = urllib.request.Request(url, data=data, headers=headers, method=method)
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.status, json.loads(resp.read().decode())
-        except urllib.error.HTTPError as exc:
-            try:
-                return exc.code, json.loads(exc.read().decode())
-            except Exception:
-                return exc.code, {}
-        except Exception as exc:  # transient network / truncated body
+            out = subprocess.run(cmd, capture_output=True, text=True,
+                                 timeout=timeout + 10)
+            payload, _, code = out.stdout.rpartition("\n")
+            if code.strip().isdigit():
+                try:
+                    return int(code), json.loads(payload)
+                except json.JSONDecodeError:
+                    return int(code), {}
+            last = out.stderr.strip() or "empty response"
+        except Exception as exc:
             last = exc
-            time.sleep(2 * (attempt + 1))
+        time.sleep(2 * (attempt + 1))
     raise RuntimeError(f"{method} {url} failed: {last}")
 
 
